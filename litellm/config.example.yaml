@@ -1,0 +1,29 @@
+# Self-contained LiteLLM proxy configuration for hermes-shunt.
+#
+# SHUNT_BULK_MODEL: Optional worker model used for bulk file-reading
+#   delegations. Leave unset to use the active proxy model.
+# SHUNT_WRITE_MODEL: Optional worker model used for boilerplate/code-writing
+#   delegations. Leave unset to use the active proxy model.
+# SHUNT_MAX_CORPUS_TOKENS: Maximum estimated token count for an assembled
+#   corpus before delegation is rejected. Defaults to 100000.
+# SHUNT_LITELLM_STATS_FILE: Optional path to a JSON stats file where shunt
+#   delegation usage and token metrics are recorded.
+
+model_list:
+  - model_name: mock-worker
+    litellm_params:
+      model: openai/mock-worker
+      # Set MOCK_API_BASE to override this local mock endpoint.
+      api_base: os.environ/MOCK_API_BASE
+      # Fallback value: http://localhost:4123/v1
+      # Set MOCK_API_KEY to override this test key.
+      api_key: os.environ/MOCK_API_KEY
+      # Fallback value: sk-shunt-test
+
+general_settings:
+  # Set MASTER_KEY in the environment. Fallback example: sk-shunt-master-key
+  master_key: os.environ/MASTER_KEY
+
+litellm_settings:
+  callbacks:
+    - shunt_litellm.handler_instance
