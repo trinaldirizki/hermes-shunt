@@ -1,7 +1,19 @@
 """LiteLLM gateway callback for hermes-shunt delegation aliases.
 
-The callback moves only the delegation lane to the gateway. Read gating and
-corpus assembly remain client-side in the Hermes plugin.
+The gateway owns only the delegation lane: clients call the virtual models
+``shunt/bulk-reader`` / ``shunt/code-writer`` and this callback injects the
+mode system prompt, enforces the corpus guard, appends the usage footer, and
+records JSONL stats. Read gating and corpus assembly stay client-side.
+
+Routing doctrine: alias -> worker mapping lives in the proxy ``model_list``
+(config is SSOT, org admins already manage it). The callback never rewrites
+``data["model"]``: the router resolves the alias deployment before the
+provider call, and a hook-side rewrite would race the router.
+
+Semantics ported from the Hermes plugin (plugin/delegate.py, plugin/modes.py
+-- Apache-2.0, see NOTICE): verbatim mode instructions, temperature 0.2
+default, chars/4 corpus estimate, actionable split-the-batch error, and the
+usage footer format.
 """
 
 from __future__ import annotations
@@ -48,20 +60,28 @@ _ALIAS_MODES = {
     "bulk-reader": _BULK_INSTRUCTIONS,
     "code-writer": _CODE_INSTRUCTIONS,
 }
+_ALIAS_PREFIX = "shunt/"
+
+# Guard default mirrors plugin/config.py DEFAULT_MAX_CORPUS_TOKENS.
+_DEFAULT_MAX_CORPUS_TOKENS = 100_000
 
 
-def _env_model(mode: str) -> str:
-    name = "SHUNT_BULK_MODEL" if mode == "bulk-reader" else "SHUNT_WRITE_MODEL"
-    return os.environ.get(name) or "deepseek-chat"
+def _disabled() -> bool:
+    """Kill-switch parity with the client plugin (SHUNT_DISABLE_HOOK=1)."""
+    return os.environ.get("SHUNT_DISABLE_HOOK", "") == "1"
 
 
-def _messages(data: dict[str, Any]) -> list[Any]:
+def _max_corpus_tokens() -> int:
+    raw = os.environ.get("SHUNT_MAX_CORPUS_TOKENS", "")
+    try:
+        return int(raw) if raw.strip() else _DEFAULT_MAX_CORPUS_TOKENS
+    except ValueError:
+        return _DEFAULT_MAX_CORPUS_TOKENS  # garbage falls back, as client
+
+
+def _messages(data: dict[str, Any]) -> list[Any] | None:
     messages = data.get("messages")
-    if isinstance(messages, list):
-        return messages
-    messages = []
-    data["messages"] = messages
-    return messages
+    return messages if isinstance(messages, list) else None
 
 
 def _content(message: Any) -> str:
@@ -99,6 +119,11 @@ def _set_message_content(message: Any, content: str) -> None:
         setattr(message, "content", content)
 
 
+def _response_model(response: Any) -> str:
+    value = response.get("model") if isinstance(response, dict) else getattr(response, "model", None)
+    return value if isinstance(value, str) and value else "?"
+
+
 def _response_usage(response: Any) -> Any:
     return response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
 
@@ -130,28 +155,37 @@ def _metadata_from_kwargs(kwargs: Any) -> dict[str, Any]:
     return {}
 
 
+def _alias_mode(data: dict[str, Any]) -> str | None:
+    """Structural gate: a shunt call is 'model starts with shunt/ AND has a
+    messages list'. Deliberately not gated on call_type -- the proxy reports
+    'acompletion' for /v1/chat/completions in some versions, 'completion' in
+    others, and gating on it silently no-ops the whole lane."""
+    model = data.get("model")
+    if not isinstance(model, str) or not model.startswith(_ALIAS_PREFIX):
+        return None
+    if _messages(data) is None:
+        return None
+    mode = model.removeprefix(_ALIAS_PREFIX)
+    return mode if mode in _ALIAS_MODES else None
+
+
 class ShuntHandler(CustomLogger):
-    """Rewrite shunt aliases and add gateway-side accounting."""
+    """Augment shunt alias calls; never touches non-shunt traffic."""
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
-        if call_type != "completion" or not isinstance(data, dict):
+        if _disabled() or not isinstance(data, dict):
             return data
-        model = data.get("model")
-        if not isinstance(model, str) or not model.startswith("shunt/"):
+        mode = _alias_mode(data)
+        if mode is None:
             return data
-        mode = model.removeprefix("shunt/")
-        if mode not in _ALIAS_MODES:
-            return data
-        worker_model = _env_model(mode)
         messages = _messages(data)
+        if messages is None:  # unreachable: _alias_mode verified a list exists
+            return data
         corpus = "".join(_content(message) for message in messages
-                          if (message.get("role") if isinstance(message, dict)
-                              else getattr(message, "role", None)) == "user")
+                         if (message.get("role") if isinstance(message, dict)
+                             else getattr(message, "role", None)) == "user")
         corpus_tokens = len(corpus) // 4
-        try:
-            max_tokens = int(os.environ.get("SHUNT_MAX_CORPUS_TOKENS", "100000"))
-        except (TypeError, ValueError):
-            max_tokens = 100000
+        max_tokens = _max_corpus_tokens()
         if corpus_tokens > max_tokens:
             raise HTTPException(
                 status_code=400,
@@ -160,13 +194,11 @@ class ShuntHandler(CustomLogger):
                         "raise SHUNT_MAX_CORPUS_TOKENS if the worker has headroom."),
             )
         messages.insert(0, {"role": "system", "content": _ALIAS_MODES[mode]})
-        data["model"] = worker_model
         if "temperature" not in data:
             data["temperature"] = 0.2
         metadata = _metadata(data)
         metadata["shunt_mode"] = mode
         metadata["shunt_corpus_tokens"] = corpus_tokens
-        metadata["shunt_worker_model"] = worker_model
         return data
 
     async def async_post_call_success_hook(self, data, user_api_key_dict, response):
@@ -176,6 +208,7 @@ class ShuntHandler(CustomLogger):
         message = _response_message(response)
         content = _content(message)
         if not content.strip():
+            # z.ai empty-reply quirk, enforced gateway-side for every client.
             raise HTTPException(
                 status_code=502,
                 detail=("delegation returned an empty reply from the gateway worker; "
@@ -183,7 +216,7 @@ class ShuntHandler(CustomLogger):
             )
         mode = metadata["shunt_mode"]
         corpus_tokens = metadata.get("shunt_corpus_tokens", 0)
-        worker_model = metadata.get("shunt_worker_model", data.get("model", "?"))
+        worker_model = _response_model(response)
         _set_message_content(
             message,
             content + f" [shunt: ~{corpus_tokens} corpus tokens | delegated to "
@@ -196,13 +229,10 @@ class ShuntHandler(CustomLogger):
         if "shunt_mode" not in metadata:
             return
         usage = _response_usage(response_obj)
-        model = metadata.get("shunt_worker_model")
-        if not model and isinstance(kwargs, dict):
-            model = kwargs.get("model", "?")
         record = {
             "ts": _datetime.datetime.now().isoformat(timespec="seconds"),
             "mode": metadata.get("shunt_mode"),
-            "model": model or "?",
+            "model": _response_model(response_obj) or "?",
             "prompt_tokens": _usage_value(usage, "prompt_tokens", "input_tokens"),
             "completion_tokens": _usage_value(usage, "completion_tokens", "output_tokens"),
             "corpus_tokens": int(metadata.get("shunt_corpus_tokens", 0)),
@@ -217,4 +247,3 @@ class ShuntHandler(CustomLogger):
 
 
 handler_instance = ShuntHandler()
-

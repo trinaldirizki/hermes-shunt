@@ -1,176 +1,113 @@
-hermes-shunt gateway lane
-==========================
+hermes-shunt gateway lane (LiteLLM)
+====================================
 
-Gateway-side LiteLLM routing for hermes-shunt delegation calls. The client
-continues to decide what should be delegated and assembles the file corpus;
-the LiteLLM gateway owns the worker-model route, callbacks, and usage stats.
+Gateway-side delegation lane for hermes-shunt, as a LiteLLM custom-handler
+callback. Clients call the virtual models `shunt/bulk-reader` and
+`shunt/code-writer`; the gateway injects the mode system prompt (verbatim
+from the Hermes plugin), enforces the corpus guard, appends the usage
+footer, and records JSONL stats. Read gating and corpus assembly stay
+client-side — the gateway never touches the filesystem.
 
-This lane is a POC. Local mock verification is supported; organization-wide
-rollout requires separate approval.
+Verified against LiteLLM 1.102.1 (unit: 13 tests; E2E: mock-worker proxy,
+all 4 checks). This is a POC: local-mock verification only, org rollout is
+a separate approval.
 
-## Client-side versus gateway-side
+## What lives where
 
-| Concern | Client-side | Gateway-side |
+| Concern | Hermes plugin (client) | LiteLLM callback (gateway) |
 |---|---|---|
-| Read gate | Blocks large full-file reads and redirects the model to delegation | Not responsible |
-| Path validation | Validates requested paths | Not responsible |
-| Corpus assembly | Reads files and builds the file-wrapped corpus and question | Receives the assembled delegation request |
-| Delegation mode | Selects `bulk-reader` or `code-writer` | Routes the corresponding virtual alias |
-| Worker model | Requests a delegation route | Selects the configured LiteLLM backend model |
-| Retry and timeout policy | Handles the delegation call contract | Applies gateway and provider limits |
-| Usage accounting | Records client-side avoided-context metrics | Records worker usage through LiteLLM callbacks |
-| Returned answer | Adds the worker answer to the orchestrator context | Returns the provider response |
+| Read gate (block >350-line full reads, cumulative gate) | yes | never (tool layer, invisible to gateway) |
+| Path validation + corpus assembly | yes | never (files are client-local) |
+| Mode system prompts + temperature 0.2 | plugin/modes.py | injected here, verbatim |
+| Corpus guard (chars/4, split-the-batch 400) | plugin/delegate.py | enforced here |
+| Empty-reply rejection (z.ai quirk) | retry x3 client-side | HTTP 502 here |
+| Usage footer | yes | appended here |
+| Stats JSONL | ~/.hermes/hermes-shunt-stats.jsonl | ~/.litellm/shunt-stats.jsonl |
+| Alias -> worker routing | SHUNT_WORKER_MODEL + trust gates | model_list in proxy config (SSOT) |
 
-The corpus must not be assembled by the gateway. The client sends the
-delegation prompt to one of these virtual aliases:
+Both halves stay independent (owner decision 2026-09-23): the Hermes plugin
+is unchanged; other OpenAI-compatible clients use the gateway lane directly.
 
-| Virtual alias | Use |
-|---|---|
-| `shunt/bulk-reader` | Summarize or answer questions about an assembled file corpus |
-| `shunt/code-writer` | Generate boilerplate or a narrowly scoped implementation from an assembled corpus |
+## Files
 
-## Request flow
+- `shunt_litellm.py` — the callback (`ShuntHandler` + `handler_instance`).
+  Register: `litellm_settings.callbacks: [shunt_litellm.handler_instance]`.
+  Stdlib-only apart from guarded litellm/fastapi imports; importable
+  without litellm installed.
+- `config.example.yaml` — proxy config: the two aliases as `model_list`
+  entries pointing at the real worker deployment, master key from env,
+  callback registration.
+- `e2e/` — reproducible local verification (mock OpenAI worker on
+  localhost:4123, proxy on 4199; no real credentials).
 
-orchestrator
-  -> client read gate
-  -> client path validation and corpus assembly
-  -> LiteLLM alias: shunt/bulk-reader or shunt/code-writer
-  -> worker model
-  -> concise answer
-  -> orchestrator context
+## Design decisions
 
-The gateway sees the delegation request, not the original filesystem access.
-Filesystem permissions, path allow-rules, and corpus construction remain
-client responsibilities.
+1. **Routing is config-SSOT.** The alias→worker mapping is a `model_list`
+   entry, not an env var rewritten by the hook. The router resolves the
+   deployment (with fallbacks/retries/budgets); a hook-side model rewrite
+   happens after routing and breaks. If you want a different worker per
+   mode, point the two `model_list` entries at different deployments.
+2. **No call_type gate.** LiteLLM reports `acompletion` (not `completion`)
+   for `/v1/chat/completions` in some versions; gating on call_type
+   silently no-ops the lane (this is exactly what bit the first E2E
+   attempt). The hook gates structurally instead: model starts with
+   `shunt/` AND a messages list exists.
+3. **Empty reply → HTTP 502** with retry guidance, gateway-side. This moves
+   the z.ai empty-reply handling from every client to one place. Note it
+   does not auto-retry: the client (or LiteLLM's own retries/fallbacks)
+   retries the alias.
+4. **Stats schema matches** plugin/stats.py (`ts/mode/model/prompt_tokens/
+   completion_tokens/corpus_tokens`) so the existing weekly CSV snapshot
+   tooling keeps working across both stores.
 
-## Configuration
+## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SHUNT_BULK_MODEL` | `deepseek-chat` | Backend model for `shunt/bulk-reader` |
-| `SHUNT_WRITE_MODEL` | `deepseek-chat` | Backend model for `shunt/code-writer` |
-| `SHUNT_MAX_CORPUS_TOKENS` | `100000` | Maximum estimated assembled-corpus size accepted by the lane |
-| `SHUNT_LITELLM_STATS_FILE` | `~/.litellm/shunt-stats.jsonl` | JSONL destination for gateway-side delegation usage records |
+| `SHUNT_MAX_CORPUS_TOKENS` | `100000` | Corpus guard limit (chars/4 estimate) |
+| `SHUNT_LITELLM_STATS_FILE` | `~/.litellm/shunt-stats.jsonl` | JSONL stats path |
+| `SHUNT_DISABLE_HOOK` | unset | `1` = kill-switch: aliases pass through untouched |
 
-Environment variables configure the route targets; they do not move corpus
-assembly into the gateway. The client must enforce the same corpus limit before
-making the request.
+## Local verification (POC isolation — localhost only)
 
-## LiteLLM model aliases
+```bash
+python3 -m venv /tmp/shunt-litellm-venv
+/tmp/shunt-litellm-venv/bin/pip install litellm pytest
 
-Example `litellm.yaml`:
+# unit tests (no network)
+cd <repo>
+/tmp/shunt-litellm-venv/bin/python -m pytest tests/test_litellm_lane.py -v
 
-model_list:
-  - model_name: shunt/bulk-reader
-    litellm_params:
-      model: os.environ/SHUNT_BULK_MODEL
-      api_key: os.environ/DEEPSEEK_API_KEY
+# end-to-end against a mock worker
+cp litellm/shunt_litellm.py /tmp/  # or run from a dir containing it
+/tmp/shunt-litellm-venv/bin/python litellm/e2e/client_check.py
+```
 
-  - model_name: shunt/code-writer
-    litellm_params:
-      model: os.environ/SHUNT_WRITE_MODEL
-      api_key: os.environ/DEEPSEEK_API_KEY
+The E2E asserts, in order: (1) `shunt/bulk-reader` returns the mock answer
+plus the `[shunt: ...]` footer; (2) the worker received the verbatim
+BULK_READER system prompt; (3) an empty worker reply surfaces as HTTP 502;
+(4) the stats JSONL records the delegation. It prints `E2E: ALL PASS` and
+exits 0 only when every check holds; both subprocesses are torn down in
+`finally`.
 
-general_settings:
-  master_key: os.environ/LITELLM_MASTER_KEY
-  callbacks:
-    - shunt_stats
+Prerequisites the script assumes: `/tmp/shunt-litellm-venv` exists, and a
+copy of `shunt_litellm.py` is importable from the config dir (LiteLLM
+resolves callback modules relative to the config file's directory — copy
+the handler next to the config, as the script does).
 
-The exact provider prefix and credentials depend on the deployment. Keep the
-virtual aliases stable so clients do not need provider-specific configuration.
+## Rollout notes (org gateway — separate approval)
 
-## Callback configuration reference
+- Vendor `shunt_litellm.py` on the proxy host or bake it into the proxy
+  image; register the callback once in `litellm_settings.callbacks`.
+- Add the two alias entries to the org `model_list` pointing at the
+  approved worker deployment.
+- The callback is fail-open for non-shunt traffic (structural gate returns
+  data unchanged) — zero behavior change for existing callers.
+- Stats file is host-local JSONL; for org use, ship it to the existing
+  weekly snapshot pipeline instead.
 
-Configure the LiteLLM callback through the gateway's normal callback
-mechanism. The callback should:
+## Isolation law
 
-- record only delegation calls using the `shunt/` aliases;
-- write one JSON object per completed call to
-  `SHUNT_LITELLM_STATS_FILE`;
-- record the alias, resolved model, provider, status, latency, prompt tokens,
-  completion tokens, and total tokens;
-- avoid recording file contents, assembled corpus text, API keys, or full
-  prompts;
-- flush records so a process interruption does not lose completed calls.
-
-A callback entry may be registered by name when the callback is installed in
-the gateway environment:
-
-general_settings:
-  callbacks:
-    - shunt_stats
-
-For a Python callback implementation, use LiteLLM's supported custom callback
-registration and configure the resulting callback name in the same
-`general_settings.callbacks` list. The callback must treat the stats path as
-configuration, expand `~` for the gateway user, create parent directories,
-and append rather than replace the JSONL file.
-
-A minimal record shape is:
-
-{"alias":"shunt/bulk-reader","model":"deepseek-chat","status":"success","prompt_tokens":9320,"completion_tokens":899,"total_tokens":10219}
-
-## Local verification
-
-Local verification is mock-only. Do not point this procedure at production
-provider credentials or organization traffic.
-
-Start a local LiteLLM proxy with mock or test-provider credentials:
-
-export SHUNT_BULK_MODEL=deepseek-chat
-export SHUNT_WRITE_MODEL=deepseek-chat
-export SHUNT_MAX_CORPUS_TOKENS=100000
-export SHUNT_LITELLM_STATS_FILE="$HOME/.litellm/shunt-stats.jsonl"
-
-litellm --config litellm.yaml --port 4000
-
-Verify the aliases are exposed:
-
-curl -s http://127.0.0.1:4000/v1/models \
-  -H "Authorization: Bearer $LITELLM_MASTER_KEY"
-
-Send a small assembled-corpus request to each lane:
-
-curl -s http://127.0.0.1:4000/v1/chat/completions \
-  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "shunt/bulk-reader",
-    "messages": [
-      {
-        "role": "user",
-        "content": "Question: list the exported functions.\n\n<file path=\"fixture.ts\">\nexport function one() {}\nexport function two() {}\n</file>"
-      }
-    ]
-  }'
-
-curl -s http://127.0.0.1:4000/v1/chat/completions \
-  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "shunt/code-writer",
-    "messages": [
-      {
-        "role": "user",
-        "content": "Implement the requested module using this assembled pattern corpus:\n\n<file path=\"pattern.ts\">\nexport function existing() {}\n</file>"
-      }
-    ]
-  }'
-
-Confirm that the callback appended successful records:
-
-tail -n  syd "$SHUNT_LITELLM_STATS_FILE"
-
-The local check passes only when both aliases return a response and the stats
-file contains usage records without prompt or corpus contents.
-
-## Isolation and rollout
-
-This POC is isolated to local mock verification only. It must not be enabled
-for organization traffic, shared gateways, or production credentials without
-separate approval.
-
-Before any approved rollout, review the provider allow-list, callback data
-handling, retention policy, gateway authentication, rate limits, and corpus
-size limits. Client-side read gates and corpus assembly must remain enabled;
-the gateway lane is not a replacement for those controls.
+This POC never touches org endpoints. All verification runs against
+localhost mocks. Promoting the lane to the org gateway is a separate,
+explicitly approved step (owner: gateway admin).

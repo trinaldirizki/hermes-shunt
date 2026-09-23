@@ -1,28 +1,35 @@
-# Self-contained LiteLLM proxy configuration for hermes-shunt.
+# LiteLLM proxy configuration for the hermes-shunt gateway lane.
 #
-# SHUNT_BULK_MODEL: Optional worker model used for bulk file-reading
-#   delegations. Leave unset to use the active proxy model.
-# SHUNT_WRITE_MODEL: Optional worker model used for boilerplate/code-writing
-#   delegations. Leave unset to use the active proxy model.
-# SHUNT_MAX_CORPUS_TOKENS: Maximum estimated token count for an assembled
-#   corpus before delegation is rejected. Defaults to 100000.
-# SHUNT_LITELLM_STATS_FILE: Optional path to a JSON stats file where shunt
-#   delegation usage and token metrics are recorded.
+# Routing doctrine: alias -> worker mapping lives HERE (config is SSOT).
+# Each shunt alias is a model_list entry pointing at the real worker
+# deployment, so the router (not a hook) resolves it, with all the usual
+# LiteLLM features: fallbacks, retries, budgets, tracking.
+#
+# Environment variables read by the callback (shunt_litellm.py):
+#   SHUNT_MAX_CORPUS_TOKENS   corpus guard limit, default 100000
+#   SHUNT_LITELLM_STATS_FILE  JSONL stats path, default ~/.litellm/shunt-stats.jsonl
+#   SHUNT_DISABLE_HOOK        "1" = kill-switch, aliases pass through untouched
+#
+# Deploy this file next to shunt_litellm.py (litellm imports callbacks
+# relative to the config file's directory) or vendor the handler on the
+# proxy host PYTHONPATH.
 
 model_list:
-  - model_name: mock-worker
+  # Delegation aliases: model_name is what clients call; litellm_params.model
+  # is the real worker behind it.
+  - model_name: shunt/bulk-reader
     litellm_params:
-      model: openai/mock-worker
-      # Set MOCK_API_BASE to override this local mock endpoint.
-      api_base: os.environ/MOCK_API_BASE
-      # Fallback value: http://localhost:4123/v1
-      # Set MOCK_API_KEY to override this test key.
-      api_key: os.environ/MOCK_API_KEY
-      # Fallback value: sk-shunt-test
+      model: openai/gpt-5.6-luna            # e.g. the org gateway worker
+      api_base: os.environ/SHUNT_WORKER_API_BASE
+      api_key: os.environ/SHUNT_WORKER_API_KEY
+  - model_name: shunt/code-writer
+    litellm_params:
+      model: openai/gpt-5.6-luna
+      api_base: os.environ/SHUNT_WORKER_API_BASE
+      api_key: os.environ/SHUNT_WORKER_API_KEY
 
 general_settings:
-  # Set MASTER_KEY in the environment. Fallback example: sk-shunt-master-key
-  master_key: os.environ/MASTER_KEY
+  master_key: os.environ/LITELLM_MASTER_KEY
 
 litellm_settings:
   callbacks:
