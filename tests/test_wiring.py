@@ -88,7 +88,10 @@ class TestRegistrations(unittest.TestCase):
     def test_skills_registered(self):
         self.assertEqual(set(self.ctx.skills), {"bulk-reader", "code-writer"})
         for p in self.ctx.skills.values():
-            self.assertTrue(os.path.isdir(p), p)
+            # The host reads the registered path as TEXT, so it must be the
+            # SKILL.md file — registering the directory raises Errno 21 on read.
+            self.assertTrue(os.path.isfile(p), p)
+            self.assertEqual(os.path.basename(p), "SKILL.md", p)
 
     def test_command_registered(self):
         self.assertIn("shunt", self.ctx.commands)
