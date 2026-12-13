@@ -216,6 +216,24 @@ and the "How it works" diagrams above.
 - Small files — delegation overhead exceeds savings under 350 lines
 - Architectural decisions — judgment stays on the orchestrator
 
+## Disclosure
+
+What this plugin does on your machine once installed:
+
+- **Network calls:** worker requests go through Hermes's own model routing
+  (`ctx.llm`) to whichever provider you have configured. The plugin reads no API
+  keys and adds no endpoints of its own.
+- **Files read:** `bulk_read` reads the file paths the agent hands it, read-only.
+  `code_write` reads one reference file.
+- **Files written:** `code_write` writes one file at the path the agent gives it.
+  The only other write is the usage log below.
+- **Usage log:** an append-only local JSONL at `~/.hermes/hermes-shunt-stats.jsonl`
+  (override with `SHUNT_STATS_FILE`) records model, byte sizes and timings. It is
+  never sent anywhere — there is no telemetry or usage reporting of any kind.
+- **Shell commands:** none. The plugin spawns no processes.
+- **Background processes:** none. The hooks run synchronously in-process.
+- **Stored credentials:** none.
+
 ## License
 
 Apache-2.0. Mode instruction texts and routing semantics ported from
