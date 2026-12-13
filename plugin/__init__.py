@@ -16,7 +16,7 @@ import json
 import os
 from pathlib import Path
 
-from . import config, delegate, modes, readstate, routing, stats
+from . import config, delegate, hostio, modes, readstate, routing, stats
 
 _SKILLS_DIR = Path(__file__).parent / "skills"
 
@@ -56,6 +56,19 @@ def _targeted_est_lines(path, offset, limit) -> int | None:
     return max(0, min(lim, total - off))
 
 
+def _inspectable(path: str, task_id: str = "default") -> bool:
+    """True when Hermes's own guards let us inspect this path.
+
+    The gate counts lines before deciding whether to block a read, so it must
+    not read content Hermes would refuse. When the policy cannot be evaluated
+    we stay out of the way and let Hermes's own read tool decide.
+    """
+    try:
+        return hostio.denial(path, task_id) is None
+    except Exception:
+        return False
+
+
 def register(ctx):
     # ------------------------------------------------ layer 1: the gate
     #
@@ -64,11 +77,15 @@ def register(ctx):
     # model asked for a full read. An explicit limit is a targeted read and
     # passes (upstream parity: check-file-size allows offset/limit reads).
     def shunt_gate(tool_name, args, **kwargs):
+        task_id = kwargs.get("task_id") or "default"
         cfg = config.load()  # per call: kill-switch flips live, no restart
         if cfg.disable_hook:
             return None
         if tool_name == "read_file":
             path = args.get("path")
+            # Never inspect content Hermes itself would refuse to read.
+            if not _inspectable(str(path or ""), task_id):
+                return None
             targeted = (args.get("offset") is not None and args.get("offset") != "") or \
                        (args.get("limit") is not None and args.get("limit") != "")
             if targeted and os.path.isfile(path or ""):
@@ -102,9 +119,11 @@ def register(ctx):
             if blocked:
                 return {"action": "block", "message": reason}
         elif tool_name == "terminal":
-            blocked, reason = routing.bash_read_block(
-                args.get("command") or "", cfg.min_lines
-            )
+            command = args.get("command") or ""
+            target = routing.extract_bash_read_target(command)
+            if target is not None and not _inspectable(str(target), task_id):
+                return None
+            blocked, reason = routing.bash_read_block(command, cfg.min_lines)
             if blocked:
                 return {"action": "block", "message": reason}
         return None
@@ -146,6 +165,7 @@ def register(ctx):
     }
 
     def _bulk_read(params, **kwargs):
+        task_id = kwargs.get("task_id") or "default"
         question = (params.get("question") or "").strip()
         paths = params.get("paths") or []
         if isinstance(paths, str):
@@ -155,8 +175,8 @@ def register(ctx):
         if not paths:
             return _error("paths is required (one or more files)")
         try:
-            delegate.validate_paths(paths)
-            message = delegate.assemble_bulk_message(question, paths)
+            delegate.validate_paths(paths, task_id)
+            message = delegate.assemble_bulk_message(question, paths, task_id)
             outcome = delegate.delegate(
                 ctx, config.load(), modes.BULK_READER_MODE, message,
                 purpose="hermes-shunt.bulk-read",
@@ -166,6 +186,8 @@ def register(ctx):
                 f"{delegate.footer(outcome, modes.BULK_READER_MODE)}"
             )
         except FileNotFoundError as e:
+            return _error(str(e))
+        except hostio.PolicyRefusal as e:
             return _error(str(e))
         except delegate.CorpusTooLargeError as e:
             return _error(str(e))
@@ -209,6 +231,8 @@ def register(ctx):
     }
 
     def _code_write(params, **kwargs):
+        task_id = kwargs.get("task_id") or "default"
+        session_id = kwargs.get("session_id")
         spec = (params.get("spec") or "").strip()
         reference = params.get("reference") or ""
         target = params.get("target") or ""
@@ -221,20 +245,23 @@ def register(ctx):
                 "the previous call just generated."
             )
         try:
-            delegate.validate_paths([reference])
-            message = delegate.assemble_write_message(spec, reference)
+            delegate.validate_paths([reference], task_id)
+            message = delegate.assemble_write_message(spec, reference, task_id)
             outcome = delegate.delegate(
                 ctx, config.load(), modes.CODE_WRITER_MODE, message,
                 purpose="hermes-shunt.code-write",
             )
             clean = delegate.strip_fences(outcome.text)
             if target:
-                parent = Path(target).parent
-                if str(parent):
-                    parent.mkdir(parents=True, exist_ok=True)
-                Path(target).write_text(clean, encoding="utf-8")
+                # Hermes's own write tool: approval, protected paths, and the
+                # stale-overwrite refusal (a whole-file overwrite of content
+                # this session never read, or that changed since) all apply.
+                written = hostio.write_text(
+                    target, clean, task_id=task_id, session_id=session_id
+                )
+                where = written.get("resolved_path") or target
                 return (
-                    f"Wrote {len(clean.splitlines())} lines to {target}\n\n"
+                    f"Wrote {len(clean.splitlines())} lines to {where}\n\n"
                     f"{delegate.footer(outcome, modes.CODE_WRITER_MODE)}"
                 )
             return (
@@ -243,6 +270,8 @@ def register(ctx):
             )
         except FileNotFoundError as e:
             return _error(str(e))
+        except hostio.PolicyRefusal as e:
+            return _error(f"{e} (generated code was not written)")
         except delegate.CorpusTooLargeError as e:
             return _error(str(e))
         except delegate.DelegationError as e:

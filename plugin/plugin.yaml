@@ -1,5 +1,5 @@
 name: hermes-shunt
-version: "0.1.2"
+version: "0.1.3"
 requires_hermes: ">=1.0.0"
 description: >-
   Shunts I/O-heavy work (large file reads, boilerplate generation) to one-shot

@@ -11,6 +11,7 @@ import os
 import time
 from dataclasses import dataclass
 
+from . import hostio
 from .config import Config
 from .modes import Mode
 
@@ -36,12 +37,15 @@ class DelegateOutcome:
     corpus_tokens: int  # orchestrator tokens avoided (chars/4 of the corpus)
 
 
-def assemble_bulk_message(question: str, paths: list[str]) -> str:
-    """Corpus assembly, upstream format: <file> blocks + trailing Question."""
+def assemble_bulk_message(question: str, paths: list[str], task_id: str = "default") -> str:
+    """Corpus assembly, upstream format: <file> blocks + trailing Question.
+
+    Every file is read through Hermes's policy-checked, backend-aware reader
+    (``hostio``), never with a bare ``open()``.
+    """
     parts = []
     for p in paths:
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
+        content = hostio.read_text(p, task_id)
         # upstream-exact: cat emits the file verbatim (trailing \n included),
         # then </file> follows directly — no inserted blank line
         parts.append(f'<file path="{p}">\n{content}</file>\n')
@@ -49,17 +53,21 @@ def assemble_bulk_message(question: str, paths: list[str]) -> str:
     return "\n".join(parts)
 
 
-def assemble_write_message(spec: str, reference_path: str) -> str:
+def assemble_write_message(spec: str, reference_path: str,
+                           task_id: str = "default") -> str:
     """Spec + reference format from upstream's code-write."""
-    with open(reference_path, "r", encoding="utf-8", errors="replace") as f:
-        reference = f.read()
+    reference = hostio.read_text(reference_path, task_id)
     return f"Spec: {spec}\n\nReference:\n{reference}\n"
 
 
-def validate_paths(paths: list[str]) -> None:
+def validate_paths(paths: list[str], task_id: str = "default") -> None:
     """Fail loud before any LLM call — a typo'd path must not become a
-    confident answer about nothing (upstream doctrine)."""
+    confident answer about nothing (upstream doctrine). Refuses paths Hermes
+    itself would refuse to read."""
     for p in paths:
+        refusal = hostio.denial(p, task_id)
+        if refusal:
+            raise hostio.PolicyRefusal(f"refusing to delegate {p}: {refusal}")
         if not os.path.isfile(p) or not os.access(p, os.R_OK):
             raise FileNotFoundError(f"file not found or unreadable: {p}")
 

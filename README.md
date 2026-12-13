@@ -220,16 +220,30 @@ and the "How it works" diagrams above.
 
 What this plugin does on your machine once installed:
 
-- **Network calls:** worker requests go through Hermes's own model routing
-  (`ctx.llm`) to whichever provider you have configured. The plugin reads no API
-  keys and adds no endpoints of its own.
-- **Files read:** `bulk_read` reads the file paths the agent hands it, read-only.
-  `code_write` reads one reference file.
-- **Files written:** `code_write` writes one file at the path the agent gives it.
-  The only other write is the usage log below.
+- **The gate blocks reads.** `pre_tool_call` denies `read_file` on files above
+  `SHUNT_MIN_LINES` (default 350) and, when the cumulative gate is on, denies
+  further targeted reads of a file once its already-shown lines exceed that
+  threshold; it also denies `terminal` commands that would dump a large file.
+  `pre_llm_call` injects a short routing primer into the prompt.
+  `SHUNT_DISABLE_HOOK=1` disables all of it.
+- **Full file contents are sent to your model provider.** `bulk_read` sends the
+  complete text of every path the agent passes it, and `code_write` sends the
+  complete text of its reference file, to whichever provider Hermes is
+  configured to use (`ctx.llm`). The plugin reads no API keys and adds no
+  endpoints of its own, but the files themselves leave your machine.
+- **File access goes through Hermes's own tooling.** Reads and writes use the
+  host file tools, so protected-path policy, redaction rules, backend selection
+  (local, container, SSH) and write approval apply. If that tooling cannot be
+  imported, the plugin refuses the delegation instead of opening the path
+  itself, and the gate stays out of the way.
+- **Writes never clobber unseen files.** `code_write` writes through Hermes's
+  `write_file`, which refuses a whole-file overwrite of a file this session has
+  not read or that changed since. On refusal the generated code is returned as
+  an error and nothing is written.
 - **Usage log:** an append-only local JSONL at `~/.hermes/hermes-shunt-stats.jsonl`
-  (override with `SHUNT_STATS_FILE`) records model, byte sizes and timings. It is
-  never sent anywhere — there is no telemetry or usage reporting of any kind.
+  (override with `SHUNT_STATS_FILE`) records timestamp, mode, model and token
+  counts (prompt, completion, corpus). It is never sent anywhere — there is no
+  telemetry or usage reporting of any kind.
 - **Shell commands:** none. The plugin spawns no processes.
 - **Background processes:** none. The hooks run synchronously in-process.
 - **Stored credentials:** none.
