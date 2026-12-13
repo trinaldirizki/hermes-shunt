@@ -256,11 +256,14 @@ def register(ctx):
     )
 
     # ------------------------------------------------ layer 3: skills
+    # register_skill() stores the path verbatim and skill_view() reads it as text,
+    # so the path must be the SKILL.md FILE, not the skill directory (a directory
+    # raises "Is a directory" / Errno 21 on read).
     ctx.register_skill(
-        "bulk-reader", _SKILLS_DIR / "bulk-reader"
+        "bulk-reader", _SKILLS_DIR / "bulk-reader" / "SKILL.md"
     )
     ctx.register_skill(
-        "code-writer", _SKILLS_DIR / "code-writer"
+        "code-writer", _SKILLS_DIR / "code-writer" / "SKILL.md"
     )
 
     # ------------------------------------------------ /shunt command
